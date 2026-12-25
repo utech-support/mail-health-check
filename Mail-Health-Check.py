@@ -395,6 +395,7 @@ def run_check(cfg: dict) -> str:
         name = srv["name"]
         proto = srv.get("protocol", "imap_smtp").lower()
         fwd_mode = bool(srv.get("forward_to_canary", False))
+        fwd_fallback = (proto == "ews") and bool(srv.get("forward_fallback", False)) and not fwd_mode
         ssl_info = (
             {"https443": check_ssl_expiry_endpoint(srv.get("imap_host") or srv.get("smtp_host"), 443, False, timeout)}
             if fwd_mode
@@ -404,6 +405,7 @@ def run_check(cfg: dict) -> str:
             "type": srv.get("type", ""),
             "protocol": proto,
             "fwd_mode": fwd_mode,
+            "fwd_fallback": fwd_fallback,
             "out_send": None,
             "out_send_err": None,
             "out_recv": None,
@@ -411,6 +413,7 @@ def run_check(cfg: dict) -> str:
             "in_send_err": None,
             "in_recv": None,
             "in_recv_err": None,
+            "in_fwd_recv": None,
             "ssl": ssl_info,
         }
 
@@ -442,7 +445,7 @@ def run_check(cfg: dict) -> str:
             )
             records[name]["in_send"] = f"{elapsed:.1f}s"
             inbound_tokens[name] = in_tok
-            if fwd_mode:
+            if fwd_mode or fwd_fallback:
                 canary_forward_tokens[f"FWD::{name}"] = in_tok
         except Exception as e:
             records[name]["in_send_err"] = short_err(e)
@@ -459,7 +462,11 @@ def run_check(cfg: dict) -> str:
             canary_res = check_mailbox_any(canary, all_canary_tokens, delete_after, timeout)
             for k, res in canary_res.items():
                 if k.startswith("FWD::"):
-                    records[k[5:]]["in_recv"] = res
+                    srv_name = k[5:]
+                    if records[srv_name]["fwd_mode"]:
+                        records[srv_name]["in_recv"] = res
+                    else:
+                        records[srv_name]["in_fwd_recv"] = res
                 else:
                     records[k]["out_recv"] = res
         except Exception as e:
@@ -497,7 +504,12 @@ def run_check(cfg: dict) -> str:
             else:
                 out_icon, out_txt, out_state = "❌", "Chưa nhận được mail Forward", "fail"
         elif r["out_send_err"]:
-            out_icon, out_txt, out_state = "❌", f"Gửi lỗi ({html.escape(r['out_send_err'])})", "fail"
+            if r["fwd_fallback"] and r["in_fwd_recv"] and r["in_fwd_recv"]["status"] == "INBOX":
+                out_icon, out_txt, out_state = "⚠️", f"OK qua Fallback Forward (EWS gửi lỗi: {html.escape(r['out_send_err'])})", "warn"
+            elif r["fwd_fallback"] and r["in_fwd_recv"] and r["in_fwd_recv"]["status"] == "SPAM":
+                out_icon, out_txt, out_state = "⚠️", f"Fallback Forward vào SPAM (EWS gửi lỗi: {html.escape(r['out_send_err'])})", "warn"
+            else:
+                out_icon, out_txt, out_state = "❌", f"Gửi lỗi ({html.escape(r['out_send_err'])})", "fail"
         elif canary_err:
             out_icon, out_txt, out_state = "⚠️", f"Canary lỗi ({html.escape(canary_err)})", "warn"
         elif r["out_recv"] and r["out_recv"]["status"] == "INBOX":
@@ -510,7 +522,12 @@ def run_check(cfg: dict) -> str:
         if r["in_send_err"]:
             in_icon, in_txt, in_state = "❌", f"Canary gửi lỗi ({html.escape(r['in_send_err'])})", "fail"
         elif r["in_recv_err"]:
-            in_icon, in_txt, in_state = "❌", f"{proto_tag} lỗi ({html.escape(r['in_recv_err'])})", "fail"
+            if r["fwd_fallback"] and r["in_fwd_recv"] and r["in_fwd_recv"]["status"] == "INBOX":
+                in_icon, in_txt, in_state = "⚠️", f"OK qua Fallback Forward ({r['in_send']}) — {proto_tag} lỗi: {html.escape(r['in_recv_err'])}", "warn"
+            elif r["fwd_fallback"] and r["in_fwd_recv"] and r["in_fwd_recv"]["status"] == "SPAM":
+                in_icon, in_txt, in_state = "⚠️", f"Fallback Forward vào SPAM — {proto_tag} lỗi: {html.escape(r['in_recv_err'])}", "warn"
+            else:
+                in_icon, in_txt, in_state = "❌", f"{proto_tag} lỗi ({html.escape(r['in_recv_err'])})", "fail"
         elif r["in_recv"] and r["in_recv"]["status"] == "INBOX":
             in_icon, in_txt, in_state = "✅", f"OK ({r['in_send']})", "ok"
         elif r["in_recv"] and r["in_recv"]["status"] == "SPAM":
