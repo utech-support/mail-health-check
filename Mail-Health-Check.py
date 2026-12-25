@@ -352,14 +352,22 @@ def run_check(cfg: dict) -> str:
 
     outbound_tokens = {}
     inbound_tokens = {}
+    canary_forward_tokens = {}  # server_name -> IN token expected back at Canary via auto-forward
     records = {}
 
     for srv in servers:
         name = srv["name"]
         proto = srv.get("protocol", "imap_smtp").lower()
+        fwd_mode = bool(srv.get("forward_to_canary", False))
+        ssl_info = (
+            {"https443": check_ssl_expiry_endpoint(srv.get("imap_host") or srv.get("smtp_host"), 443, False, timeout)}
+            if fwd_mode
+            else check_ssl_expiry(srv, timeout)
+        )
         records[name] = {
             "type": srv.get("type", ""),
             "protocol": proto,
+            "fwd_mode": fwd_mode,
             "out_send": None,
             "out_send_err": None,
             "out_recv": None,
@@ -367,25 +375,26 @@ def run_check(cfg: dict) -> str:
             "in_send_err": None,
             "in_recv": None,
             "in_recv_err": None,
-            "ssl": check_ssl_expiry(srv, timeout),
+            "ssl": ssl_info,
         }
 
-        # 1) Outbound: Internal server -> Canary
-        out_tok = f"OUT-{uuid.uuid4().hex[:10].upper()}"
-        try:
-            elapsed = send_mail_any(
-                srv,
-                canary["email"],
-                f"[MAILCHECK {out_tok}] {name} -> Canary",
-                f"Automated health check from {name} at {now_str} (GMT+7).",
-                timeout,
-            )
-            records[name]["out_send"] = f"{elapsed:.1f}s"
-            outbound_tokens[name] = out_tok
-        except Exception as e:
-            records[name]["out_send_err"] = short_err(e)
+        # 1) Outbound: Internal server -> Canary (skip when forward_to_canary mode only)
+        if not fwd_mode:
+            out_tok = f"OUT-{uuid.uuid4().hex[:10].upper()}"
+            try:
+                elapsed = send_mail_any(
+                    srv,
+                    canary["email"],
+                    f"[MAILCHECK {out_tok}] {name} -> Canary",
+                    f"Automated health check from {name} at {now_str} (GMT+7).",
+                    timeout,
+                )
+                records[name]["out_send"] = f"{elapsed:.1f}s"
+                outbound_tokens[name] = out_tok
+            except Exception as e:
+                records[name]["out_send_err"] = short_err(e)
 
-        # 2) Inbound: Canary -> Internal server
+        # 2) Inbound: Canary -> Internal server (for fwd_mode, server forwards it back to Canary!)
         in_tok = f"IN-{uuid.uuid4().hex[:10].upper()}"
         try:
             elapsed = send_mail_any(
@@ -397,26 +406,33 @@ def run_check(cfg: dict) -> str:
             )
             records[name]["in_send"] = f"{elapsed:.1f}s"
             inbound_tokens[name] = in_tok
+            if fwd_mode:
+                canary_forward_tokens[f"FWD::{name}"] = in_tok
         except Exception as e:
             records[name]["in_send_err"] = short_err(e)
 
     if outbound_tokens or inbound_tokens:
         time.sleep(wait_seconds)
 
-    # 3) Check Canary mailbox for all outbound tokens
+    # 3) Check Canary mailbox for outbound tokens + forwarded inbound tokens
     canary_err = None
-    if outbound_tokens:
+    all_canary_tokens = dict(outbound_tokens)
+    all_canary_tokens.update(canary_forward_tokens)
+    if all_canary_tokens:
         try:
-            canary_res = check_mailbox_any(canary, outbound_tokens, delete_after, timeout)
-            for name, res in canary_res.items():
-                records[name]["out_recv"] = res
+            canary_res = check_mailbox_any(canary, all_canary_tokens, delete_after, timeout)
+            for k, res in canary_res.items():
+                if k.startswith("FWD::"):
+                    records[k[5:]]["in_recv"] = res
+                else:
+                    records[k]["out_recv"] = res
         except Exception as e:
             canary_err = short_err(e)
 
-    # 4) Check each internal server mailbox for its inbound token
+    # 4) Check each non-forwarded internal server mailbox for its inbound token
     for srv in servers:
         name = srv["name"]
-        if name not in inbound_tokens:
+        if srv.get("forward_to_canary", False) or name not in inbound_tokens:
             continue
         try:
             srv_res = check_mailbox_any(srv, {name: inbound_tokens[name]}, delete_after, timeout)
@@ -435,7 +451,16 @@ def run_check(cfg: dict) -> str:
         r = records[name]
         proto_tag = "EWS 443" if r["protocol"] == "ews" else "IMAP"
 
-        if r["out_send_err"]:
+        if r["fwd_mode"]:
+            if canary_err:
+                out_icon, out_txt, out_state = "⚠️", f"Canary lỗi ({html.escape(canary_err)})", "warn"
+            elif r["in_recv"] and r["in_recv"]["status"] == "INBOX":
+                out_icon, out_txt, out_state = "✅", "OK (Forward về Canary)", "ok"
+            elif r["in_recv"] and r["in_recv"]["status"] == "SPAM":
+                out_icon, out_txt, out_state = "⚠️", f"Forward vào SPAM ({html.escape(str(r['in_recv']['folder']))})", "warn"
+            else:
+                out_icon, out_txt, out_state = "❌", "Chưa nhận được mail Forward", "fail"
+        elif r["out_send_err"]:
             out_icon, out_txt, out_state = "❌", f"Gửi lỗi ({html.escape(r['out_send_err'])})", "fail"
         elif canary_err:
             out_icon, out_txt, out_state = "⚠️", f"Canary lỗi ({html.escape(canary_err)})", "warn"
@@ -457,7 +482,13 @@ def run_check(cfg: dict) -> str:
         else:
             in_icon, in_txt, in_state = "❌", "Không nhận được", "fail"
 
-        if r["protocol"] == "ews":
+        if r["fwd_mode"]:
+            h_txt, h_state = format_ssl_badge(r["ssl"]["https443"], ssl_warn_days)
+            ssl_states = (h_state,)
+            ssl_icon = "❌" if "fail" in ssl_states else ("⚠️" if "warn" in ssl_states else "🔒")
+            ssl_line = f"SSL: {ssl_icon} HTTPS 443: {h_txt}"
+            all_states = (out_state, in_state, h_state)
+        elif r["protocol"] == "ews":
             ews_txt, ews_state = format_ssl_badge(r["ssl"]["ews"], ssl_warn_days)
             ssl_states = (ews_state,)
             ssl_icon = "❌" if "fail" in ssl_states else ("⚠️" if "warn" in ssl_states else "🔒")
