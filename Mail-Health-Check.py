@@ -23,6 +23,7 @@ import socket
 import ssl
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -319,19 +320,35 @@ def check_mailbox_any(server_cfg: dict, tokens: dict, delete_after: bool, timeou
 
 def send_telegram(bot_token: str, chat_id: str, text_html: str) -> None:
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = urllib.parse.urlencode(
-        {
-            "chat_id": chat_id,
-            "text": text_html,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, method="POST")
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-        if not body.get("ok"):
-            raise RuntimeError(f"Telegram API error: {body}")
+    target_id = chat_id
+    for attempt in range(2):
+        payload = urllib.parse.urlencode(
+            {
+                "chat_id": target_id,
+                "text": text_html,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": "true",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                if not body.get("ok"):
+                    raise RuntimeError(f"Telegram API error: {body}")
+                return
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            try:
+                err_json = json.loads(err_body)
+            except Exception:
+                err_json = {}
+            new_chat_id = err_json.get("parameters", {}).get("migrate_to_chat_id")
+            if new_chat_id and attempt == 0:
+                print(f"Group upgraded to supergroup! Retrying with chat_id={new_chat_id}")
+                target_id = str(new_chat_id)
+                continue
+            raise RuntimeError(f"Telegram HTTP {e.code}: {err_body}") from e
 
 
 def format_ssl_badge(pair: tuple, warn_days: int) -> tuple:
