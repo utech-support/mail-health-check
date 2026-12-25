@@ -3,7 +3,7 @@ name: Daily Mail Health Check
 on:
   schedule:
     # 06:00, 09:00, 12:00, 15:00, 18:00 giờ Việt Nam (UTC+7)
-    - cron: '0 2,5,8,11,23 * * *'
+    - cron: '53 1,4,7,10,22 * * *'
   workflow_dispatch:
 
 jobs:
