@@ -1,0 +1,38 @@
+name: Daily Mail Health Check
+
+on:
+  schedule:
+    # 06:00, 09:00, 12:00, 15:00, 18:00 giờ Việt Nam (UTC+7)
+    - cron: '0 2,5,8,11,23 * * *'
+  workflow_dispatch:
+
+jobs:
+  check-mail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Lấy code từ repository
+        uses: actions/checkout@v4
+
+      - name: Thiết lập Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Tạo config.json từ GitHub Secret (đã mã hóa)
+        env:
+          MAIL_CONFIG_JSON: ${{ secrets.MAIL_CONFIG_JSON }}
+        run: |
+          if [ -z "$MAIL_CONFIG_JSON" ]; then
+            echo "Thiếu Secret MAIL_CONFIG_JSON!" >&2
+            exit 1
+          fi
+          printf '%s' "$MAIL_CONFIG_JSON" > config.json
+
+      - name: Chạy kiểm tra email và gửi báo cáo Telegram
+        run: python3 Mail-Health-Check.py -c config.json
+
+      - name: Xóa file cấu hình tạm
+        if: always()
+        run: rm -f config.json
