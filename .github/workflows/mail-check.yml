@@ -20,6 +20,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Cài thư viện exchangelib (hỗ trợ Exchange EWS 443)
+        run: pip install --quiet exchangelib
+
       - name: Tạo config.json từ GitHub Secret (đã mã hóa)
         env:
           MAIL_CONFIG_JSON: ${{ secrets.MAIL_CONFIG_JSON }}
