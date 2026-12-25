@@ -1,4 +1,3 @@
-```python
 #!/usr/bin/env python3
 """
 Daily round-trip email health check + SSL/TLS cert expiry check.
@@ -563,4 +562,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-```
