@@ -1,3 +1,4 @@
+```python
 #!/usr/bin/env python3
 """
 Daily round-trip email health check + SSL/TLS cert expiry check.
@@ -147,46 +148,52 @@ def send_ews_mail(server_cfg: dict, to_email: str, subject: str, body: str) -> f
     return time.monotonic() - start
 
 
-def check_ews_for_tokens(server_cfg: dict, tokens: dict, delete_after: bool) -> dict:
-    from exchangelib import EWSDateTime, UTC
-
+def _check_ews_once(server_cfg: dict, tokens: dict, delete_after: bool) -> dict:
     results = {label: {"status": "MISSING", "folder": None} for label in tokens}
     account = _connect_ews(server_cfg)
-    since = EWSDateTime.now(tz=UTC) - timedelta(hours=2)
+
+    # Fetch only the 25 newest subjects (much faster than Exchange 2010 full-text filter)
+    inbox_items = list(account.inbox.all().order_by("-datetime_received").only("subject")[:25])
+    try:
+        junk_items = list(account.junk.all().order_by("-datetime_received").only("subject")[:25])
+    except Exception:
+        junk_items = []
 
     for label, token in tokens.items():
-        # Only scan recent messages so large Exchange 2010 mailboxes respond fast
-        inbox_items = list(
-            account.inbox.filter(datetime_received__gte=since, subject__contains=token)[:5]
-        )
-        if inbox_items:
+        matched_inbox = [it for it in inbox_items if it.subject and token in it.subject]
+        if matched_inbox:
             if delete_after:
-                for item in inbox_items:
+                for it in matched_inbox:
                     try:
-                        item.delete()
+                        it.delete()
                     except Exception:
                         pass
             results[label] = {"status": "INBOX", "folder": "Inbox"}
             continue
 
-        # Check Junk Email
-        try:
-            junk_items = list(
-                account.junk.filter(datetime_received__gte=since, subject__contains=token)[:5]
-            )
-        except Exception:
-            junk_items = []
-        if junk_items:
+        matched_junk = [it for it in junk_items if it.subject and token in it.subject]
+        if matched_junk:
             if delete_after:
-                for item in junk_items:
+                for it in matched_junk:
                     try:
-                        item.delete()
+                        it.delete()
                     except Exception:
                         pass
             results[label] = {"status": "SPAM", "folder": "Junk Email"}
-            continue
 
     return results
+
+
+def check_ews_for_tokens(server_cfg: dict, tokens: dict, delete_after: bool) -> dict:
+    last_exc = None
+    for attempt in range(2):
+        try:
+            return _check_ews_once(server_cfg, tokens, delete_after)
+        except Exception as e:
+            last_exc = e
+            if attempt == 0:
+                time.sleep(5)
+    raise last_exc
 
 
 # ---------------------------------------------------------------------------
@@ -556,3 +563,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
