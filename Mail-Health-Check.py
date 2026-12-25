@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Daily round-trip email health check + SSL/TLS cert expiry check
-for Exchange On-Prem, MDaemon, and Zimbra.
-Uses Python standard library only (no pip install required).
+Daily round-trip email health check + SSL/TLS cert expiry check.
+Supports:
+  - SMTP/IMAP (for MDaemon, Zimbra, and IMAP-enabled servers)
+  - Exchange On-Premise EWS over HTTPS 443 via `exchangelib` (no IMAP 993 or SMTP 587 needed)
 
-Architecture: Hub-and-Spoke via 1 external canary mailbox (e.g. Gmail with App Password).
+Architecture: Hub-and-Spoke via 1 canary mailbox.
   - Outbound test: Each internal server -> Canary mailbox
   - Inbound test : Canary mailbox -> Each internal server
-  - SSL check    : SMTP (587 STARTTLS / 465 SSL) & IMAP (993 SSL) cert days remaining
+  - SSL check    : Port 443 (for EWS) or SMTP/IMAP ports (for SMTP/IMAP)
   - Checks both INBOX and Junk/Spam folder, deletes test emails after verification,
-    and sends a structured HTML report to Telegram.
+    and sends a structured HTML report to Telegram (Vietnam time UTC+7).
 """
 
 import argparse
@@ -25,8 +26,10 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+
+VN_TZ = timezone(timedelta(hours=7))
 
 
 def load_config(path: str) -> dict:
@@ -34,80 +37,154 @@ def load_config(path: str) -> dict:
         return json.load(f)
 
 
+def short_err(exc: Exception) -> str:
+    msg = str(exc).strip().replace("\n", " ")
+    return msg[:95] + ("..." if len(msg) > 95 else "")
+
+
 def _cert_days_remaining(cert: dict) -> int:
     not_after = cert.get("notAfter")
     if not not_after:
         raise ValueError("Missing notAfter in certificate")
-    # Standard OpenSSL format: e.g. 'Jun 15 12:00:00 2027 GMT'
     expiry = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-    delta = expiry - datetime.now(timezone.utc)
-    return delta.days
+    return (expiry - datetime.now(timezone.utc)).days
 
 
-def _fetch_cert_unverified(host: str, port: int, starttls_smtp: bool, timeout: int) -> dict:
-    """
-    Fetch server leaf certificate using openssl-compatible stdlib TLS handshake.
-    Uses a permissive context when reading cert expiry so we can still report
-    remaining days (or expired status) even if the cert is self-signed or expired.
-    """
-    raw_ctx = ssl.create_default_context()
-    raw_ctx.check_hostname = False
-    raw_ctx.verify_mode = ssl.CERT_OPTIONAL
-
-    # Note: getpeercert() returns empty dict when verify_mode == CERT_NONE.
-    # For public-CA certs we verify normally; if verification fails (expired /
-    # self-signed), we report the exact error string cleanly.
+def _fetch_cert(host: str, port: int, starttls_smtp: bool, timeout: int) -> dict:
     verify_ctx = ssl.create_default_context()
-
     if starttls_smtp:
         with smtplib.SMTP(host, port, timeout=timeout) as smtp:
             smtp.ehlo()
             smtp.starttls(context=verify_ctx)
-            cert = smtp.sock.getpeercert()
-            return cert
+            return smtp.sock.getpeercert()
     else:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with verify_ctx.wrap_socket(sock, server_hostname=host) as ssock:
                 return ssock.getpeercert()
 
 
-def check_ssl_expiry(server_cfg: dict, timeout: int) -> dict:
-    """
-    Check SSL/TLS certificate expiry for SMTP and IMAP endpoints.
-    Returns {"smtp": (days|None, err|None), "imap": (days|None, err|None)}.
-    """
-    result = {"smtp": (None, None), "imap": (None, None)}
+def check_ssl_expiry_endpoint(host: str, port: int, starttls_smtp: bool, timeout: int) -> tuple:
+    try:
+        cert = _fetch_cert(host, port, starttls_smtp=starttls_smtp, timeout=timeout)
+        return (_cert_days_remaining(cert), None)
+    except ssl.SSLCertVerificationError as e:
+        return (None, f"TLS verify lỗi: {short_err(e)}")
+    except Exception as e:
+        return (None, short_err(e))
 
+
+def check_ssl_expiry(server_cfg: dict, timeout: int) -> dict:
+    """Return SSL expiry dict depending on protocol ('ews' vs 'imap_smtp')."""
+    protocol = server_cfg.get("protocol", "imap_smtp").lower()
+    if protocol == "ews":
+        ews_host = server_cfg.get("ews_host") or server_cfg.get("imap_host") or server_cfg.get("smtp_host")
+        ews_port = int(server_cfg.get("ews_port", 443))
+        return {
+            "ews": check_ssl_expiry_endpoint(ews_host, ews_port, starttls_smtp=False, timeout=timeout)
+        }
+
+    result = {"smtp": (None, None), "imap": (None, None)}
     smtp_host = server_cfg["smtp_host"]
     smtp_port = int(server_cfg.get("smtp_port", 587))
     smtp_sec = server_cfg.get("smtp_security", "starttls").lower()
     if smtp_sec in ("starttls", "ssl"):
-        try:
-            cert = _fetch_cert_unverified(
-                smtp_host, smtp_port, starttls_smtp=(smtp_sec == "starttls"), timeout=timeout
-            )
-            result["smtp"] = (_cert_days_remaining(cert), None)
-        except ssl.SSLCertVerificationError as e:
-            result["smtp"] = (None, f"TLS verify lỗi: {short_err(e)}")
-        except Exception as e:
-            result["smtp"] = (None, short_err(e))
+        result["smtp"] = check_ssl_expiry_endpoint(
+            smtp_host, smtp_port, starttls_smtp=(smtp_sec == "starttls"), timeout=timeout
+        )
 
     imap_host = server_cfg["imap_host"]
     imap_port = int(server_cfg.get("imap_port", 993))
     if server_cfg.get("imap_ssl", True):
-        try:
-            cert = _fetch_cert_unverified(imap_host, imap_port, starttls_smtp=False, timeout=timeout)
-            result["imap"] = (_cert_days_remaining(cert), None)
-        except ssl.SSLCertVerificationError as e:
-            result["imap"] = (None, f"TLS verify lỗi: {short_err(e)}")
-        except Exception as e:
-            result["imap"] = (None, short_err(e))
-
+        result["imap"] = check_ssl_expiry_endpoint(imap_host, imap_port, starttls_smtp=False, timeout=timeout)
     return result
 
 
+# ---------------------------------------------------------------------------
+# EWS (Exchange On-Prem 2010–2019 over HTTPS 443) helpers using exchangelib
+# ---------------------------------------------------------------------------
+def _connect_ews(server_cfg: dict):
+    import urllib3
+    from exchangelib import Account, Configuration, Credentials, DELEGATE
+    from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
+
+    verify_tls = server_cfg.get("verify_tls", True)
+    if not verify_tls:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        BaseProtocol.HTTP_ADAPTER_CLS = NoVerifyHTTPAdapter
+    else:
+        # Reset to default requests adapter when verifying TLS
+        from requests.adapters import HTTPAdapter
+        BaseProtocol.HTTP_ADAPTER_CLS = HTTPAdapter
+
+    ews_host = server_cfg.get("ews_host") or server_cfg.get("imap_host") or server_cfg.get("smtp_host")
+    user = server_cfg.get("username") or server_cfg["email"]
+    password = server_cfg["password"]
+    email_addr = server_cfg["email"]
+
+    creds = Credentials(username=user, password=password)
+    config = Configuration(server=ews_host, credentials=creds)
+    return Account(
+        primary_smtp_address=email_addr,
+        config=config,
+        autodiscover=False,
+        access_type=DELEGATE,
+    )
+
+
+def send_ews_mail(server_cfg: dict, to_email: str, subject: str, body: str) -> float:
+    from exchangelib import Mailbox, Message
+
+    start = time.monotonic()
+    account = _connect_ews(server_cfg)
+    msg = Message(
+        account=account,
+        subject=subject,
+        body=body,
+        to_recipients=[Mailbox(email_address=to_email)],
+    )
+    msg.send()
+    return time.monotonic() - start
+
+
+def check_ews_for_tokens(server_cfg: dict, tokens: dict, delete_after: bool) -> dict:
+    results = {label: {"status": "MISSING", "folder": None} for label in tokens}
+    account = _connect_ews(server_cfg)
+
+    for label, token in tokens.items():
+        # Check Inbox
+        inbox_items = list(account.inbox.filter(subject__contains=token))
+        if inbox_items:
+            if delete_after:
+                for item in inbox_items:
+                    try:
+                        item.delete()
+                    except Exception:
+                        pass
+            results[label] = {"status": "INBOX", "folder": "Inbox"}
+            continue
+
+        # Check Junk Email
+        try:
+            junk_items = list(account.junk.filter(subject__contains=token))
+        except Exception:
+            junk_items = []
+        if junk_items:
+            if delete_after:
+                for item in junk_items:
+                    try:
+                        item.delete()
+                    except Exception:
+                        pass
+            results[label] = {"status": "SPAM", "folder": "Junk Email"}
+            continue
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Standard SMTP / IMAP helpers (stdlib only)
+# ---------------------------------------------------------------------------
 def send_smtp_mail(server_cfg: dict, to_email: str, subject: str, body: str, timeout: int) -> float:
-    """Send a test email via SMTP and return elapsed seconds."""
     start = time.monotonic()
     msg = EmailMessage()
     msg["From"] = server_cfg["email"]
@@ -166,10 +243,6 @@ def _imap_search_and_delete(imap: imaplib.IMAP4, folder: str, token: str, delete
 
 
 def check_imap_for_tokens(server_cfg: dict, tokens: dict, delete_after: bool, timeout: int) -> dict:
-    """
-    Connect once via IMAP to `server_cfg` and check for each token in `tokens`.
-    Returns dict of label -> {"status": "INBOX"|"SPAM"|"MISSING", "folder": str|None}.
-    """
     host = server_cfg["imap_host"]
     port = int(server_cfg.get("imap_port", 993))
     use_ssl = server_cfg.get("imap_ssl", True)
@@ -218,6 +291,18 @@ def check_imap_for_tokens(server_cfg: dict, tokens: dict, delete_after: bool, ti
     return results
 
 
+def send_mail_any(server_cfg: dict, to_email: str, subject: str, body: str, timeout: int) -> float:
+    if server_cfg.get("protocol", "imap_smtp").lower() == "ews":
+        return send_ews_mail(server_cfg, to_email, subject, body)
+    return send_smtp_mail(server_cfg, to_email, subject, body, timeout)
+
+
+def check_mailbox_any(server_cfg: dict, tokens: dict, delete_after: bool, timeout: int) -> dict:
+    if server_cfg.get("protocol", "imap_smtp").lower() == "ews":
+        return check_ews_for_tokens(server_cfg, tokens, delete_after)
+    return check_imap_for_tokens(server_cfg, tokens, delete_after, timeout)
+
+
 def send_telegram(bot_token: str, chat_id: str, text_html: str) -> None:
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = urllib.parse.urlencode(
@@ -235,13 +320,7 @@ def send_telegram(bot_token: str, chat_id: str, text_html: str) -> None:
             raise RuntimeError(f"Telegram API error: {body}")
 
 
-def short_err(exc: Exception) -> str:
-    msg = str(exc).strip().replace("\n", " ")
-    return msg[:90] + ("..." if len(msg) > 90 else "")
-
-
 def format_ssl_badge(pair: tuple, warn_days: int) -> tuple:
-    """Return (text, state) for a single (days, err) tuple."""
     days, err = pair
     if err:
         return (f"lỗi ({html.escape(err)})", "warn")
@@ -261,7 +340,7 @@ def run_check(cfg: dict) -> str:
     timeout = int(cfg.get("timeout_seconds", 25))
     ssl_warn_days = int(cfg.get("ssl_warn_days", 14))
     delete_after = bool(cfg.get("delete_test_emails", True))
-    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+    now_str = datetime.now(VN_TZ).strftime("%d/%m/%Y %H:%M")
 
     outbound_tokens = {}
     inbound_tokens = {}
@@ -269,8 +348,10 @@ def run_check(cfg: dict) -> str:
 
     for srv in servers:
         name = srv["name"]
+        proto = srv.get("protocol", "imap_smtp").lower()
         records[name] = {
             "type": srv.get("type", ""),
+            "protocol": proto,
             "out_send": None,
             "out_send_err": None,
             "out_recv": None,
@@ -284,11 +365,11 @@ def run_check(cfg: dict) -> str:
         # 1) Outbound: Internal server -> Canary
         out_tok = f"OUT-{uuid.uuid4().hex[:10].upper()}"
         try:
-            elapsed = send_smtp_mail(
+            elapsed = send_mail_any(
                 srv,
                 canary["email"],
                 f"[MAILCHECK {out_tok}] {name} -> Canary",
-                f"Automated morning health check from {name} at {now_str}.",
+                f"Automated health check from {name} at {now_str} (GMT+7).",
                 timeout,
             )
             records[name]["out_send"] = f"{elapsed:.1f}s"
@@ -299,11 +380,11 @@ def run_check(cfg: dict) -> str:
         # 2) Inbound: Canary -> Internal server
         in_tok = f"IN-{uuid.uuid4().hex[:10].upper()}"
         try:
-            elapsed = send_smtp_mail(
+            elapsed = send_mail_any(
                 canary,
                 srv["email"],
                 f"[MAILCHECK {in_tok}] Canary -> {name}",
-                f"Automated morning inbound check to {name} at {now_str}.",
+                f"Automated inbound check to {name} at {now_str} (GMT+7).",
                 timeout,
             )
             records[name]["in_send"] = f"{elapsed:.1f}s"
@@ -314,23 +395,23 @@ def run_check(cfg: dict) -> str:
     if outbound_tokens or inbound_tokens:
         time.sleep(wait_seconds)
 
-    # 3) Check Canary IMAP for all outbound tokens
+    # 3) Check Canary mailbox for all outbound tokens
     canary_err = None
     if outbound_tokens:
         try:
-            canary_res = check_imap_for_tokens(canary, outbound_tokens, delete_after, timeout)
+            canary_res = check_mailbox_any(canary, outbound_tokens, delete_after, timeout)
             for name, res in canary_res.items():
                 records[name]["out_recv"] = res
         except Exception as e:
             canary_err = short_err(e)
 
-    # 4) Check each internal server IMAP for its inbound token
+    # 4) Check each internal server mailbox for its inbound token
     for srv in servers:
         name = srv["name"]
         if name not in inbound_tokens:
             continue
         try:
-            srv_res = check_imap_for_tokens(srv, {name: inbound_tokens[name]}, delete_after, timeout)
+            srv_res = check_mailbox_any(srv, {name: inbound_tokens[name]}, delete_after, timeout)
             records[name]["in_recv"] = srv_res[name]
         except Exception as e:
             records[name]["in_recv_err"] = short_err(e)
@@ -344,12 +425,12 @@ def run_check(cfg: dict) -> str:
     for srv in servers:
         name = srv["name"]
         r = records[name]
+        proto_tag = "EWS 443" if r["protocol"] == "ews" else "IMAP"
 
-        # Outbound
         if r["out_send_err"]:
             out_icon, out_txt, out_state = "❌", f"Gửi lỗi ({html.escape(r['out_send_err'])})", "fail"
         elif canary_err:
-            out_icon, out_txt, out_state = "⚠️", f"Canary IMAP lỗi ({html.escape(canary_err)})", "warn"
+            out_icon, out_txt, out_state = "⚠️", f"Canary lỗi ({html.escape(canary_err)})", "warn"
         elif r["out_recv"] and r["out_recv"]["status"] == "INBOX":
             out_icon, out_txt, out_state = "✅", f"OK ({r['out_send']})", "ok"
         elif r["out_recv"] and r["out_recv"]["status"] == "SPAM":
@@ -357,11 +438,10 @@ def run_check(cfg: dict) -> str:
         else:
             out_icon, out_txt, out_state = "❌", "Không tới Canary", "fail"
 
-        # Inbound
         if r["in_send_err"]:
             in_icon, in_txt, in_state = "❌", f"Canary gửi lỗi ({html.escape(r['in_send_err'])})", "fail"
         elif r["in_recv_err"]:
-            in_icon, in_txt, in_state = "❌", f"IMAP lỗi ({html.escape(r['in_recv_err'])})", "fail"
+            in_icon, in_txt, in_state = "❌", f"{proto_tag} lỗi ({html.escape(r['in_recv_err'])})", "fail"
         elif r["in_recv"] and r["in_recv"]["status"] == "INBOX":
             in_icon, in_txt, in_state = "✅", f"OK ({r['in_send']})", "ok"
         elif r["in_recv"] and r["in_recv"]["status"] == "SPAM":
@@ -369,13 +449,20 @@ def run_check(cfg: dict) -> str:
         else:
             in_icon, in_txt, in_state = "❌", "Không nhận được", "fail"
 
-        # SSL expiry
-        smtp_ssl_txt, smtp_ssl_state = format_ssl_badge(r["ssl"]["smtp"], ssl_warn_days)
-        imap_ssl_txt, imap_ssl_state = format_ssl_badge(r["ssl"]["imap"], ssl_warn_days)
-        ssl_states = (smtp_ssl_state, imap_ssl_state)
-        ssl_icon = "❌" if "fail" in ssl_states else ("⚠️" if "warn" in ssl_states else "🔒")
+        if r["protocol"] == "ews":
+            ews_txt, ews_state = format_ssl_badge(r["ssl"]["ews"], ssl_warn_days)
+            ssl_states = (ews_state,)
+            ssl_icon = "❌" if "fail" in ssl_states else ("⚠️" if "warn" in ssl_states else "🔒")
+            ssl_line = f"SSL: {ssl_icon} HTTPS 443: {ews_txt}"
+            all_states = (out_state, in_state, ews_state)
+        else:
+            smtp_ssl_txt, smtp_ssl_state = format_ssl_badge(r["ssl"]["smtp"], ssl_warn_days)
+            imap_ssl_txt, imap_ssl_state = format_ssl_badge(r["ssl"]["imap"], ssl_warn_days)
+            ssl_states = (smtp_ssl_state, imap_ssl_state)
+            ssl_icon = "❌" if "fail" in ssl_states else ("⚠️" if "warn" in ssl_states else "🔒")
+            ssl_line = f"SSL: {ssl_icon} SMTP {smtp_ssl_txt} | IMAP {imap_ssl_txt}"
+            all_states = (out_state, in_state, smtp_ssl_state, imap_ssl_state)
 
-        all_states = (out_state, in_state, smtp_ssl_state, imap_ssl_state)
         if "fail" in all_states:
             header_icon = "❌"
             fail_count += 1
@@ -393,7 +480,7 @@ def run_check(cfg: dict) -> str:
             f"{header_icon} <b>{srv_label}</b>\n"
             f"   • Gửi đi: {out_icon} {out_txt}\n"
             f"   • Nhận về: {in_icon} {in_txt}\n"
-            f"   • SSL: {ssl_icon} SMTP {smtp_ssl_txt} | IMAP {imap_ssl_txt}"
+            f"   • {ssl_line}"
         )
 
     overall = "✅ BÌNH THƯỜNG" if (fail_count == 0 and warn_count == 0) else (
@@ -401,7 +488,7 @@ def run_check(cfg: dict) -> str:
     )
 
     report = (
-        f"<b>BÁO CÁO EMAIL BUỔI SÁNG — {now_str}</b>\n"
+        f"<b>BÁO CÁO EMAIL — {now_str} (GMT+7)</b>\n"
         f"Trạng thái: <b>{overall}</b>\n"
         f"Tổng hợp: ✅ {ok_count} | ⚠️ {warn_count} | ❌ {fail_count} (trên {len(servers)} hệ thống)\n"
         f"\n" + "\n\n".join(lines)
@@ -410,7 +497,7 @@ def run_check(cfg: dict) -> str:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Daily mail round-trip + SSL check with Telegram report")
+    parser = argparse.ArgumentParser(description="Daily mail round-trip + SSL check (SMTP/IMAP & Exchange EWS 443)")
     parser.add_argument("-c", "--config", default="config.json", help="Path to config.json")
     parser.add_argument("--no-telegram", action="store_true", help="Print report to stdout only")
     args = parser.parse_args()
