@@ -107,6 +107,7 @@ def _connect_ews(server_cfg: dict):
     from exchangelib import Account, Configuration, Credentials, DELEGATE
     from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
 
+    BaseProtocol.TIMEOUT = int(server_cfg.get("ews_timeout", 60))
     verify_tls = server_cfg.get("verify_tls", True)
     if not verify_tls:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -147,12 +148,17 @@ def send_ews_mail(server_cfg: dict, to_email: str, subject: str, body: str) -> f
 
 
 def check_ews_for_tokens(server_cfg: dict, tokens: dict, delete_after: bool) -> dict:
+    from exchangelib import EWSDateTime, UTC
+
     results = {label: {"status": "MISSING", "folder": None} for label in tokens}
     account = _connect_ews(server_cfg)
+    since = EWSDateTime.now(tz=UTC) - timedelta(hours=2)
 
     for label, token in tokens.items():
-        # Check Inbox
-        inbox_items = list(account.inbox.filter(subject__contains=token))
+        # Only scan recent messages so large Exchange 2010 mailboxes respond fast
+        inbox_items = list(
+            account.inbox.filter(datetime_received__gte=since, subject__contains=token)[:5]
+        )
         if inbox_items:
             if delete_after:
                 for item in inbox_items:
@@ -165,7 +171,9 @@ def check_ews_for_tokens(server_cfg: dict, tokens: dict, delete_after: bool) -> 
 
         # Check Junk Email
         try:
-            junk_items = list(account.junk.filter(subject__contains=token))
+            junk_items = list(
+                account.junk.filter(datetime_received__gte=since, subject__contains=token)[:5]
+            )
         except Exception:
             junk_items = []
         if junk_items:
