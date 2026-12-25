@@ -2,9 +2,8 @@ name: Daily Mail Health Check
 
 on:
   schedule:
-    # 05:53, 08:53, 11:53, 14:53, 17:53 giờ Việt Nam (UTC+7)
-    # (Chạy sớm vài phút và tránh phút :00 cao điểm để bản tin về đúng tầm 6h, 9h, 12h, 15h, 18h)
-    - cron: '53 1,4,7,10,22 * * *'
+    # 06:37, 09:37, 12:37, 15:37, 18:37, 21:37, 00:37, 03:37 giờ Việt Nam (UTC+7)
+    - cron: '37 2,5,8,11,14,17,20,23 * * *'
   workflow_dispatch:
 
 jobs:
