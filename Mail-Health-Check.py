@@ -508,6 +508,9 @@ def run_check(cfg: dict) -> str:
                 out_icon, out_txt, out_state = "⚠️", f"OK qua Fallback Forward (EWS gửi lỗi: {html.escape(r['out_send_err'])})", "warn"
             elif r["fwd_fallback"] and r["in_fwd_recv"] and r["in_fwd_recv"]["status"] == "SPAM":
                 out_icon, out_txt, out_state = "⚠️", f"Fallback Forward vào SPAM (EWS gửi lỗi: {html.escape(r['out_send_err'])})", "warn"
+            elif r["fwd_fallback"]:
+                fb_note = f"Canary lỗi: {html.escape(canary_err)}" if canary_err else "chưa thấy"
+                out_icon, out_txt, out_state = "❌", f"Gửi lỗi ({html.escape(r['out_send_err'])}) — Fallback Forward: {fb_note}", "fail"
             else:
                 out_icon, out_txt, out_state = "❌", f"Gửi lỗi ({html.escape(r['out_send_err'])})", "fail"
         elif canary_err:
@@ -526,6 +529,9 @@ def run_check(cfg: dict) -> str:
                 in_icon, in_txt, in_state = "⚠️", f"OK qua Fallback Forward ({r['in_send']}) — {proto_tag} lỗi: {html.escape(r['in_recv_err'])}", "warn"
             elif r["fwd_fallback"] and r["in_fwd_recv"] and r["in_fwd_recv"]["status"] == "SPAM":
                 in_icon, in_txt, in_state = "⚠️", f"Fallback Forward vào SPAM — {proto_tag} lỗi: {html.escape(r['in_recv_err'])}", "warn"
+            elif r["fwd_fallback"]:
+                fb_note = f"Canary lỗi: {html.escape(canary_err)}" if canary_err else "chưa thấy"
+                in_icon, in_txt, in_state = "❌", f"{proto_tag} lỗi ({html.escape(r['in_recv_err'])}) — Fallback Forward: {fb_note}", "fail"
             else:
                 in_icon, in_txt, in_state = "❌", f"{proto_tag} lỗi ({html.escape(r['in_recv_err'])})", "fail"
         elif r["in_recv"] and r["in_recv"]["status"] == "INBOX":
